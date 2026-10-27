@@ -10,6 +10,7 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
     let METHOD_FIND_AUTOCOMPLETE_PREDICTIONS = "findAutocompletePredictions"
     let METHOD_FETCH_PLACE = "fetchPlace"
     let METHOD_FETCH_PLACE_PHOTO = "fetchPlacePhoto"
+    let METHOD_SEARCH_NEARBY = "searchNearby"
     
     private var placesClient: GMSPlacesClient!
     private var lastSessionToken: GMSAutocompleteSessionToken?
@@ -55,8 +56,12 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
             filter.locationBias = locationBias
             filter.locationRestriction = locationRestriction
 
-            placesClient.findAutocompletePredictions(
-                fromQuery: query, filter: filter, sessionToken: sessionToken,
+            let request = GMSAutocompleteRequest(query: query)
+            request.filter = filter
+            request.sessionToken = sessionToken
+
+            placesClient.fetchAutocompleteSuggestions(
+                from: request,
                 callback: { (results, error) in
                     if let error = error {
                         print("findAutoCompletePredictions error: \(error)")
@@ -74,17 +79,18 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
         case METHOD_FETCH_PLACE:
             let args = call.arguments as! Dictionary<String,Any>
             let placeId = args["placeId"] as! String
-            let fields = ((args["fields"] as? [String])?.map {
-                (item) in return placeFieldFromStr(it: item)
-            })?.reduce(GMSPlaceField(), { partialResult, field in
-                return GMSPlaceField(rawValue: partialResult.rawValue | field.rawValue)
-            })
+            let properties = (args["fields"] as? [String])?.map {
+                (item) in return placePropertyFromStr(it: item)
+            } ?? [GMSPlaceProperty.all.rawValue]
             let newSessionToken = args["newSessionToken"] as? Bool ?? false
             let sessionToken = getSessionToken(force: newSessionToken == true)
-            
-            placesClient.fetchPlace(fromPlaceID: placeId,
-                                    placeFields: fields ?? GMSPlaceField.all,
-                                    sessionToken: sessionToken) { (place, error) in
+
+            let request = GMSFetchPlaceRequest(
+                placeID: placeId,
+                placeProperties: properties,
+                sessionToken: sessionToken
+            )
+            placesClient.fetchPlace(with: request) { (place, error) in
                 if let error = error {
                     print("fetchPlace error: \(error)")
                     result(FlutterError(
@@ -101,9 +107,15 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
             let args = call.arguments as! Dictionary<String,Any>
             let photoMetadataMap = args["photoMetadata"] as! Dictionary<String,Any>
             let photoRef = photoMetadataMap["photoReference"] as! String
-            
+
             if let photoMetadata = photosCache[photoRef] {
-                placesClient.loadPlacePhoto(photoMetadata, callback: { (photo, error) -> Void in
+                // maxSize from the metadata preserves the previous full-size behaviour of
+                // loadPlacePhoto; the maxWidth/maxHeight args are still ignored, as before.
+                let request = GMSFetchPhotoRequest(
+                    photoMetadata: photoMetadata,
+                    maxSize: photoMetadata.maxSize
+                )
+                placesClient.fetchPhoto(with: request, callback: { (photo, error) -> Void in
                     if let error = error {
                         print("fetchPlacePhoto error: \(error)")
                         result(FlutterError(
@@ -123,6 +135,59 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
                     details: ""
                 ))
             }
+        case METHOD_SEARCH_NEARBY:
+            let args = call.arguments as! Dictionary<String,Any>
+            let properties = (args["fields"] as? [String])?.map {
+                (item) in return placePropertyFromStr(it: item)
+            } ?? [GMSPlaceProperty.all.rawValue]
+            let locationRestriction = circularBoundsFromMap(argument: args["locationRestriction"] as? Dictionary<String, Any?>)
+            let includedTypes = args["includedTypes"] as? [String]
+            let includedPrimaryTypes = args["includedPrimaryTypes"] as? [String]
+            let excludedTypes = args["excludedTypes"] as? [String]
+            let excludedPrimaryTypes = args["excludedPrimaryTypes"] as? [String]
+            let rankPreference = args["rankPreference"] as? String
+            let regionCode = args["regionCode"] as? String
+            let maxResultCount = args["maxResultCount"] as? Int
+
+            guard let locationRestriction = locationRestriction else {
+                result(FlutterError(
+                    code: "API_ERROR",
+                    message: "locationRestriction is required",
+                    details: nil
+                ))
+                return
+            }
+
+            let request = GMSPlaceSearchNearbyRequest(locationRestriction: locationRestriction, placeProperties: properties)
+            request.includedTypes = includedTypes ?? []
+            request.includedPrimaryTypes = includedPrimaryTypes ?? []
+            request.excludedTypes = excludedTypes ?? []
+            request.excludedPrimaryTypes = excludedPrimaryTypes ?? []
+            if let maxResultCount = maxResultCount {
+                request.maxResultCount = maxResultCount
+            }
+            request.regionCode = regionCode
+            if let rankPreference = rankPreference {
+                if rankPreference == "DISTANCE" {
+                    request.rankPreference = GMSPlaceSearchNearbyRankPreference.distance
+                } else if rankPreference == "POPULARITY" {
+                    request.rankPreference = GMSPlaceSearchNearbyRankPreference.popularity
+                }
+            }
+
+            placesClient.searchNearby(with: request, completion: { (response, error) in
+                if let error = error {
+                    print("searchNearby error: \(error)")
+                    result(FlutterError(
+                        code: "API_ERROR",
+                        message: error.localizedDescription,
+                        details: nil
+                    ))
+                } else {
+                    let mappedPlaces = response?.places?.map { self.placeToMap(place: $0) }
+                    result(mappedPlaces)
+                }
+            })
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -271,47 +336,57 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
       ]
     }
     
-    private func placeFieldFromStr(it: String) -> GMSPlaceField {
+    private func placePropertyFromStr(it: String) -> String {
         switch (it) {
-        case "ADDRESS": return GMSPlaceField.formattedAddress
-        case "ADDRESS_COMPONENTS": return GMSPlaceField.addressComponents
-        case "BUSINESS_STATUS": return GMSPlaceField.businessStatus
-        case "ID": return GMSPlaceField.placeID
-        case "LAT_LNG": return GMSPlaceField.coordinate
-        case "NAME": return GMSPlaceField.name
-        case "OPENING_HOURS": return GMSPlaceField.openingHours
-        case "PHONE_NUMBER": return GMSPlaceField.phoneNumber
-        case "PHOTO_METADATAS": return GMSPlaceField.photos
-        case "PLUS_CODE": return GMSPlaceField.plusCode
-        case "PRICE_LEVEL": return GMSPlaceField.priceLevel
-        case "RATING": return GMSPlaceField.rating
-        case "TYPES": return GMSPlaceField.types
-        case "USER_RATINGS_TOTAL": return GMSPlaceField.userRatingsTotal
-        case "UTC_OFFSET": return GMSPlaceField.utcOffsetMinutes
-        case "VIEWPORT": return GMSPlaceField.viewport
-        case "WEBSITE_URI": return GMSPlaceField.website
+        case "ADDRESS": return GMSPlaceProperty.formattedAddress.rawValue
+        case "ADDRESS_COMPONENTS": return GMSPlaceProperty.addressComponents.rawValue
+        case "BUSINESS_STATUS": return GMSPlaceProperty.businessStatus.rawValue
+        case "ID": return GMSPlaceProperty.placeID.rawValue
+        case "LAT_LNG": return GMSPlaceProperty.coordinate.rawValue
+        case "NAME": return GMSPlaceProperty.name.rawValue
+        case "OPENING_HOURS": return GMSPlaceProperty.openingHours.rawValue
+        case "PHONE_NUMBER": return GMSPlaceProperty.phoneNumber.rawValue
+        case "PHOTO_METADATAS": return GMSPlaceProperty.photos.rawValue
+        case "PLUS_CODE": return GMSPlaceProperty.plusCode.rawValue
+        case "PRICE_LEVEL": return GMSPlaceProperty.priceLevel.rawValue
+        case "RATING": return GMSPlaceProperty.rating.rawValue
+        case "TYPES": return GMSPlaceProperty.types.rawValue
+        case "USER_RATINGS_TOTAL": return GMSPlaceProperty.userRatingsTotal.rawValue
+        case "UTC_OFFSET": return GMSPlaceProperty.utcOffsetMinutes.rawValue
+        case "VIEWPORT": return GMSPlaceProperty.viewport.rawValue
+        case "WEBSITE_URI": return GMSPlaceProperty.website.rawValue
         default:
-            fatalError("Invalid placeField: \(it)")
+            fatalError("Invalid placeProperty: \(it)")
         }
     }
     
-    private func responseToList(results: [GMSAutocompletePrediction]?) -> [Dictionary<String, Any?>]? {
+    private func responseToList(results: [GMSAutocompleteSuggestion]?) -> [Dictionary<String, Any?>]? {
         guard let results = results else {
             return nil;
         }
-        
-        return results.map { (prediction: GMSAutocompletePrediction) in
-            return predictionToMap(prediction: prediction) }
+
+        // A suggestion whose placeSuggestion is nil carries no placeId and cannot be
+        // represented in the Dart AutocompletePrediction contract, so it is dropped.
+        return results.compactMap { (suggestion: GMSAutocompleteSuggestion) in
+            guard let placeSuggestion = suggestion.placeSuggestion else {
+                return nil
+            }
+            return placeSuggestionToMap(placeSuggestion: placeSuggestion) }
     }
-    
-    private func predictionToMap(prediction: GMSAutocompletePrediction) -> Dictionary<String, Any?> {
+
+    private func placeSuggestionToMap(placeSuggestion: GMSAutocompletePlaceSuggestion) -> Dictionary<String, Any?> {
         return [
-            "placeId": prediction.placeID,
-            "distanceMeters": prediction.distanceMeters,
-            "primaryText": prediction.attributedPrimaryText.string,
-            "secondaryText": prediction.attributedSecondaryText?.string ?? "",
-            "fullText": prediction.attributedFullText.string,
-            "placeTypes": prediction.types.map { (it) in return it.uppercased() }
+            "placeId": placeSuggestion.placeID,
+            "distanceMeters": placeSuggestion.distanceMeters,
+            "primaryText": placeSuggestion.attributedPrimaryText.string,
+            "secondaryText": placeSuggestion.attributedSecondaryText?.string ?? "",
+            "fullText": placeSuggestion.attributedFullText.string,
+            // placeTypes is intentionally omitted. The new autocomplete API returns
+            // Places API (new) type vocabulary (e.g. "coffee_stand") that the Dart
+            // PlaceType enum in flutter_google_places_sdk_platform_interface does not
+            // know, and its fromJson throws ArgumentError on any unknown value --
+            // failing the whole request. The Dart field is nullable and unused here.
+            "placeTypes": nil
         ];
     }
 
@@ -330,18 +405,27 @@ public class SwiftFlutterGooglePlacesSdkIosPlugin: NSObject, FlutterPlugin {
                else {
             return nil
         }
-        
+
         return GMSPlaceRectangularLocationOption(northEast, southWest);
     }
-    
-    
+
+    private func circularBoundsFromMap(argument: Dictionary<String, Any?>?) -> GMSPlaceLocationRestriction? {
+        guard let argument = argument,
+              let center = latLngFromMap(argument: argument["center"] as? Dictionary<String, Any?>)?.coordinate as? CLLocationCoordinate2D,
+              let radius = argument["radius"] as? Double else {
+            return nil
+        }
+
+        return GMSPlaceCircularLocationOption(center, radius);
+    }
+
     private func latLngFromMap(argument: Dictionary<String, Any?>?) -> CLLocation? {
         guard let argument = argument,
               let lat = argument["lat"] as? Double,
               let lng = argument["lng"] as? Double else {
             return nil
         }
-        
+
         return CLLocation(latitude: lat, longitude: lng)
     }
     
